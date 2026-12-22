@@ -14,6 +14,7 @@ private const val IDLE_REPEAT_NS = 8_000_000L
 private const val IDLE_REPEATS = 3
 private const val PAD_WAIT_NS = 20_000_000L
 private const val TEXT_RETRY_NS = 150_000_000L
+private const val TEXT_QUEUE_MAX = 128_000
 private const val ACTIVE_MASK = IN_RANGE or BTN_LEFT or BTN_RIGHT or BTN_MIDDLE
 
 // Fijos por ejecucion de la app: el receptor conserva (client, last_seq) entre pausas, asi que
@@ -41,6 +42,10 @@ private const val WOL_PORT = 9
 private const val MAC_PREFIX = "mac\t"
 private const val CLIP_PREFIX = "clip\t"
 private const val IME_PREFIX = "ime\t"
+private const val NOTIF_PREFIX = "notif\t"
+private const val ICON_PREFIX = "icon\t"
+private const val NOTIF_RM_PREFIX = "notif_rm\t"
+private const val SCREEN_OFF_PREFIX = "screen_off\t"
 private const val ASK_MAC = "\uE025"
 
 /** Paquete magico de Wake-on-LAN: 6 x FF y la MAC 16 veces. null si la MAC no es valida. */
@@ -57,6 +62,9 @@ class Link(
     private val onMac: ((String) -> Unit)? = null, // null = no preguntar la MAC
     private val onClip: ((String) -> Unit)? = null, // portapapeles de la laptop
     private val onIme: ((Boolean) -> Unit)? = null, // teclado automatico al enfocar un campo
+    private val onNotif: ((id: String, app: String, title: String, body: String, icon: String?) -> Unit)? = null, // notificacion de la PC; icon en base64
+    private val onNotifRemoved: ((String) -> Unit)? = null, // notificacion cerrada en la PC
+    private val onScreenOff: ((Boolean) -> Unit)? = null, // estado de pantalla apagada en la PC
     private val onConnected: (Boolean) -> Unit,
 ) {
     private val lock = Object()
@@ -83,6 +91,9 @@ class Link(
     @Volatile private var helloSeq = 0
     @Volatile private var prevHelloSeq = 0
 
+    val isConnected: Boolean
+        get() = session != 0L && System.nanoTime() - lastWelcome < WELCOME_TIMEOUT_NS
+
     fun start() = Thread(::sendLoop, "spen-tx").apply { priority = Thread.MAX_PRIORITY }.start()
 
     /** El emisor manda el estado inactivo final y cierra el socket por su cuenta. */
@@ -93,7 +104,10 @@ class Link(
 
     /** Encola texto (U+0008 = BackSpace, U+000A = Enter). Nunca se pierde ni se reordena: ver seccion 8. */
     fun sendText(s: String) {
-        synchronized(TEXT) { TEXT.append(s) }
+        synchronized(TEXT) {
+            if (TEXT.length + s.length > TEXT_QUEUE_MAX) return
+            TEXT.append(s)
+        }
         wakeUp()
     }
 
@@ -188,7 +202,7 @@ class Link(
                 // broadcast y se le manda el paquete magico de cada MAC conocida.
                 val lost = session == 0L || now - lastWelcome >= WELCOME_TIMEOUT_NS
                 // Conectado por una direccion alternativa (VPN) se sigue probando la red local: si contesta, se prefiere.
-                if (lost || host.hostAddress in pairing.alt) searchAndWake(sock, buf, n, wake = lost)
+                if (lost || host.hostAddress?.let { it in pairing.alt } == true) searchAndWake(sock, buf, n, wake = lost)
                 nextHello = now + HELLO_NS
             }
             val s = session
@@ -270,6 +284,11 @@ class Link(
 
     private val clipParts = StringBuilder()
     private var clipNext = 0
+    private val iconParts = StringBuilder()
+    private var iconId: String? = null // null = no hay icono en curso
+    private var iconN = 0
+    private var iconNext = 0
+    private var iconReady = false
 
     private fun receiveLoop(sock: DatagramSocket) {
         val codec = Codec(hexToBytes(pairing.key))
@@ -287,6 +306,43 @@ class Link(
                 when {
                     list.startsWith(MAC_PREFIX) -> onMac?.invoke(list.removePrefix(MAC_PREFIX).trim())
                     list.startsWith(IME_PREFIX) -> onIme?.invoke(list.removePrefix(IME_PREFIX).trim() == "1")
+                    list.startsWith(NOTIF_PREFIX) -> {
+                        val f = list.split('\t', limit = 5)
+                        val icon = if (f.size == 5 && iconReady && iconId == f[1]) iconParts.toString() else null
+                        if (f.size == 5) onNotif?.invoke(f[1], f[2], f[3], f[4], icon)
+                        // el icono va justo antes de su notif: no sobrevive para una posterior
+                        iconId = null
+                        iconReady = false
+                        iconParts.setLength(0)
+                    }
+                    list.startsWith(ICON_PREFIX) -> {
+                        // icon TAB id TAB k TAB n TAB trozo: como clip, pero ligado a id y n
+                        val f = list.split('\t', limit = 5)
+                        val k = f.getOrNull(2)?.toIntOrNull() ?: 0
+                        val n = f.getOrNull(3)?.toIntOrNull() ?: 0
+                        val part = f.getOrNull(4)?.trim().orEmpty()
+                        val ok = f.size == 5 && n in 1..16 && k in 1..n && part.length <= 1000
+                        if (ok && k == 1) {
+                            iconParts.setLength(0)
+                            iconId = f[1]
+                            iconN = n
+                            iconNext = 1
+                        }
+                        if (ok && iconId == f[1] && n == iconN && k == iconNext) {
+                            iconParts.append(part)
+                            iconNext = k + 1
+                            iconReady = k == n
+                        } else {
+                            iconId = null
+                            iconReady = false
+                            iconParts.setLength(0)
+                        }
+                    }
+                    list.startsWith(NOTIF_RM_PREFIX) -> {
+                        val id = list.removePrefix(NOTIF_RM_PREFIX).trim()
+                        if (id.isNotEmpty()) onNotifRemoved?.invoke(id)
+                    }
+                    list.startsWith(SCREEN_OFF_PREFIX) -> onScreenOff?.invoke(list.removePrefix(SCREEN_OFF_PREFIX).trim() == "1")
                     list.startsWith(CLIP_PREFIX) -> {
                         // clip TAB k TAB n TAB trozo: se arma cuando llegan los n en orden
                         val f = list.split('\t', limit = 4)
@@ -322,7 +378,7 @@ class Link(
             session = s
             // Contesto desde aqui: sirve aunque la IP emparejada ya no sea la suya. La red local gana a la
             // VPN: una direccion alternativa solo se usa si la directa lleva rato sin contestar.
-            if (pkt.address.hostAddress !in pairing.alt) {
+            if (pkt.address.hostAddress?.let { it !in pairing.alt } != false) {
                 host = pkt.address
                 lastDirect = now
             } else if (now - lastDirect >= WELCOME_TIMEOUT_NS) host = pkt.address

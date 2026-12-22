@@ -156,4 +156,59 @@ class LinkTest {
         link.stop()
         sock.close()
     }
+
+    @Test
+    fun notifEvents() {
+        val posted = ArrayList<List<String?>>()
+        val removed = ArrayList<String>()
+        val screenOffEvents = ArrayList<Boolean>()
+        val latch = CountDownLatch(6)
+        val link = Link(
+            Pairing("127.0.0.1", sock.localPort, "000102030405060708090a0b0c0d0e0f", "t"),
+            onNotif = { id, app, title, body, icon ->
+                synchronized(posted) { posted.add(listOf(id, app, title, body, icon)) }
+                latch.countDown()
+            },
+            onNotifRemoved = { id ->
+                synchronized(removed) { removed.add(id) }
+                latch.countDown()
+            },
+            onScreenOff = { off ->
+                synchronized(screenOffEvents) { screenOffEvents.add(off) }
+                latch.countDown()
+            },
+        ) {}
+        link.padW = 1500
+        link.padH = 700
+        link.start()
+
+        assertEquals(1, next(2000)!![3].toInt())
+        state(2000)!!
+        wsList(1, "notif\tpc:7\tSlack\tHola\tLinea 1\nLinea 2").let { sock.send(DatagramPacket(it, it.size, pkt.socketAddress)) }
+        wsList(2, "notif_rm\tpc:7\n").let { sock.send(DatagramPacket(it, it.size, pkt.socketAddress)) }
+        wsList(3, "screen_off\t0\n").let { sock.send(DatagramPacket(it, it.size, pkt.socketAddress)) }
+        // icono completo, uno al que le falta un trozo y uno de otro id
+        listOf(
+            "icon\tpc:8\t1\t2\tUklG", "icon\tpc:8\t2\t2\tUldF", "notif\tpc:8\tA\tT\tB",
+            "icon\tpc:9\t1\t2\tUklG", "notif\tpc:9\tA\tT\tB",
+            "icon\tpc:10\t1\t1\tUklG", "notif\tpc:11\tA\tT\tB",
+        ).forEachIndexed { i, t -> wsList(4 + i, t).let { sock.send(DatagramPacket(it, it.size, pkt.socketAddress)) } }
+
+        assertTrue("onNotif, onNotifRemoved y onScreenOff deben llegar", latch.await(2, TimeUnit.SECONDS))
+        assertEquals(
+            listOf(
+                listOf("pc:7", "Slack", "Hola", "Linea 1\nLinea 2", null),
+                listOf("pc:8", "A", "T", "B", "UklGUldF"),
+                listOf("pc:9", "A", "T", "B", null),
+                listOf("pc:11", "A", "T", "B", null),
+            ),
+            synchronized(posted) { posted.toList() },
+        )
+        assertEquals(listOf("pc:7"), synchronized(removed) { removed.toList() })
+        assertEquals(listOf(false), synchronized(screenOffEvents) { screenOffEvents.toList() })
+        assertEquals("\uE02Bid1\tApp\tTit\tCuerpo\uE02C", encodePhoneNotif("id1", "App\t", "Tit\n", "Cuerpo\uE021"))
+        assertEquals("\uE02Dpc:7;", encodePhoneClose("pc:7;"))
+        link.stop()
+        sock.close()
+    }
 }

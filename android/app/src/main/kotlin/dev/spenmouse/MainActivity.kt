@@ -17,13 +17,13 @@ import android.view.WindowManager
 import android.graphics.drawable.GradientDrawable
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.view.inputmethod.InputMethodManager
 import android.widget.LinearLayout
 import android.widget.TextView
 
 private const val WS_RETRY_MS = 800L // la lista viaja por UDP sin reintento: se pide una segunda vez si no llega
 private const val IME_SETTLE_MS = 250L // el teclado anima su altura: se espera a que termine
-private const val WIDE_DP = 640 // desde este ancho la barra cabe en una sola fila
 private const val KEY_LEFT = "\uE001"
 private const val KEY_RIGHT = "\uE002"
 private const val KEY_UP = "\uE003"
@@ -40,26 +40,32 @@ private const val SET_SCALE = "\uE024"
 private const val MOBILE_SCALE = 200 // porcentaje: mas zoom para tocar con el dedo
 private const val SCALE_SETTLE_MS = 400L // margen para que la escala llegue antes de pedir el video otra vez
 private const val MOD_BASE = 0xE010 // pares abajo/arriba: Super, Ctrl, Alt, Shift
-private const val ONE_ROW_DP = 900 // desde este ancho toda la barra cabe en una fila
 private const val LIST_WORKSPACES = "\uE021"
 private const val LEND_ID = "\uE022"
 private const val LEND_WINDOW = "\uE023"
+private const val SCREEN_OFF = "\uE02F"
 private const val ZOOM_MAX = 6f
 private const val ZOOM_DP = 150f // recorrido del dedo en la franja para acercar e veces
 
 class MainActivity : Activity() {
     private lateinit var statusDot: View
+    private lateinit var pillDot: View
     private lateinit var statusName: TextView
     private lateinit var statusState: TextView
     private lateinit var hintTitle: TextView
     private lateinit var hintBody: TextView
     private lateinit var hint: View
     private lateinit var fieldRow: View
+    private lateinit var keysDeck: View
     private lateinit var bar: View
     private lateinit var showBar: View
     private lateinit var pad: PadView
     private lateinit var field: KeyField
     private lateinit var keyboardToggle: IconToggle
+    private lateinit var bellToggle: IconToggle
+    private lateinit var pinToggle: IconToggle
+    private lateinit var screenOffToggle: IconToggle
+    private lateinit var keysToggle: TextKey
     private lateinit var video: SurfaceView
     private lateinit var stage: FrameLayout
     private var screen: Screen? = null
@@ -68,12 +74,18 @@ class MainActivity : Activity() {
     private var vw = 0
     private var vh = 0
     private var imeH = 0
+    private var safeBottom = 0
+    private var safeLeft = 0
+    private var safeRight = 0
     private var imeWasOpen = false
     private var lastTapX = 0.5f
     private var lastTapY = 0.5f
     private var autoZoomPending = false
     private val resize = Runnable { if (screen != null) syncScreen() }
     private var mobile = false
+    private var notifSync = false
+    private var keepMonitor = false
+    private var screenOff = false
     private var clipStamp = 0L // marca de tiempo del portapapeles del telefono ya sincronizado
     private val mods = ArrayList<Toggle>() // Super, Ctrl, Alt, Shift: se sueltan solos tras la siguiente tecla
     private lateinit var wifiLock: WifiManager.WifiLock
@@ -105,12 +117,20 @@ class MainActivity : Activity() {
         }
 
         // Estado: punto de color + nombre + texto, para que no dependa solo del color.
+        val dotSize = (9f * dp).toInt()
         statusDot = View(this)
-        statusName = label(14f, C_TEXT).apply { typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL) }
-        statusState = label(12f, C_MUTED)
+        pillDot = View(this)
+        statusName = label(13f, C_TEXT).apply {
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+            maxWidth = (104f * dp).toInt()
+        }
+        statusState = label(11f, C_MUTED).apply {
+            maxWidth = (104f * dp).toInt()
+        }
         val status = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
-            addView(statusDot, LinearLayout.LayoutParams(gap, gap).apply { marginEnd = gap })
+            setPadding(gap, 0, gap, 0)
+            addView(statusDot, LinearLayout.LayoutParams(dotSize, dotSize).apply { marginEnd = gap })
             addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
                 addView(statusName)
@@ -119,11 +139,12 @@ class MainActivity : Activity() {
         }
 
         field = KeyField(this) { typed(it) }.apply {
-            background = rounded(C_SURFACE_2)
+            background = glassPanel(14f, C_GLASS, C_GLASS_BORDER_ACTIVE)
             setTextColor(C_TEXT)
             setHintTextColor(C_MUTED)
             minHeight = target
             setPadding(2 * gap, 0, 2 * gap, 0)
+            elevation = 8f * dp
         }
         // Un modificador queda sostenido hasta la siguiente tecla (o hasta volver a tocarlo): sirve con mouse.
         fun modCode(i: Int, on: Boolean) = (MOD_BASE + 2 * i + if (on) 0 else 1).toChar().toString()
@@ -135,77 +156,94 @@ class MainActivity : Activity() {
         mods += listOf(superButton, ctrl, alt, shift)
         fun arrow(name: String, key: String, turn: Float) =
             IconButton(this, R.drawable.ic_arrow, name) { typed(key) }.apply { rotation = turn }
-        fun LinearLayout.add(v: View) = addView(v, LinearLayout.LayoutParams(target, target).apply { marginStart = gap })
+        fun LinearLayout.addIcon(v: View) = addView(v, LinearLayout.LayoutParams(target, target))
+        fun LinearLayout.addKey(v: View) = addView(v, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, target))
 
-        // Fila A: estado y modos. Fila B: teclas. Una al lado de la otra si hay ancho, apiladas si no.
-        keyboardToggle = IconToggle(this@MainActivity, R.drawable.ic_keyboard, "Teclado", ::showKeyboard)
-        val rowA = LinearLayout(this).apply {
+        // Barra principal: 1 sola fila compacta flotante de cristal oscuro (nunca redimensiona el video).
+        // El teclado vive como boton flotante en la esquina inferior derecha para acceso directo con el pulgar.
+        val fabSize = (52f * dp).toInt()
+        keyboardToggle = IconToggle(this@MainActivity, R.drawable.ic_keyboard, "Teclado", ::showKeyboard).apply {
+            background = glassPanel(18f, C_GLASS, C_GLASS_BORDER)
+            elevation = 10f * dp
+        }
+        bellToggle = IconToggle(this@MainActivity, R.drawable.ic_bell, "Sincronizar notificaciones", ::setNotifSync)
+        pinToggle = IconToggle(this@MainActivity, R.drawable.ic_pin, "Mantener monitor en segundo plano (sin video)", ::setKeepMonitor)
+        screenOffToggle = IconToggle(this@MainActivity, R.drawable.ic_screen_off, "Apagar pantalla de la PC (el teclado físico la enciende)", ::setScreenOff)
+        keysToggle = TextKey(this@MainActivity, "Fn", "Teclas rápidas y modificadores", onChange = ::showKeysDeck)
+        val actionsStrip = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
-            addView(status, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            add(keyboardToggle)
-            add(IconToggle(this@MainActivity, R.drawable.ic_screen, "Pantalla", ::showScreen))
-            add(IconToggle(this@MainActivity, R.drawable.ic_touch, "Modo móvil: tocar directo y más zoom", ::setMobile))
-            add(IconButton(this@MainActivity, R.drawable.ic_workspace, "Workspaces", ::askWorkspaces))
-            add(IconButton(this@MainActivity, R.drawable.ic_link, "Emparejar", ::askUri))
+            addIcon(IconToggle(this@MainActivity, R.drawable.ic_screen, "Pantalla", ::showScreen))
+            addIcon(pinToggle)
+            addIcon(screenOffToggle)
+            addIcon(IconToggle(this@MainActivity, R.drawable.ic_touch, "Modo móvil: tocar directo y más zoom", ::setMobile))
+            addIcon(IconButton(this@MainActivity, R.drawable.ic_workspace, "Workspaces", ::askWorkspaces))
+            addIcon(bellToggle)
+            addKey(keysToggle)
+            addIcon(IconButton(this@MainActivity, R.drawable.ic_link, "Emparejar", ::askUri))
+            addIcon(IconButton(this@MainActivity, R.drawable.ic_chevron, "Ocultar controles") { barVisible(false) })
         }
-        val rowB = LinearLayout(this).apply {
-            gravity = Gravity.END or Gravity.CENTER_VERTICAL
-            addView(IconButton(this@MainActivity, R.drawable.ic_chevron, "Ocultar controles") { barVisible(false) }, LinearLayout.LayoutParams(target, target))
-            addView(View(this@MainActivity), LinearLayout.LayoutParams(0, 0, 1f))
-            add(superButton)
-            add(arrow("Flecha izquierda", KEY_LEFT, 0f))
-            add(arrow("Flecha abajo", KEY_DOWN, 270f))
-            add(arrow("Flecha arriba", KEY_UP, 90f))
-            add(arrow("Flecha derecha", KEY_RIGHT, 180f))
+        val actionsScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(actionsStrip)
         }
-        val rowC = LinearLayout(this).apply {
-            gravity = Gravity.END or Gravity.CENTER_VERTICAL
-            add(TextKey(this@MainActivity, "Esc", "Escape", onTap = { typed(KEY_ESC) }))
-            add(TextKey(this@MainActivity, "Tab", "Tabulador", onTap = { typed(KEY_TAB) }))
-            add(ctrl)
-            add(alt)
-            add(shift)
+        val mainDock = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            background = glassPanel(18f)
+            elevation = 8f * dp
+            setPadding(gap / 2, gap / 4, gap / 2, gap / 4)
+            addView(status, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            addView(View(this@MainActivity).apply { setBackgroundColor(C_GLASS_BORDER) }, LinearLayout.LayoutParams((1f * dp).toInt().coerceAtLeast(1), (22f * dp).toInt()).apply { marginEnd = gap / 2 })
+            addView(actionsScroll, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         }
-        val rowD = LinearLayout(this).apply {
-            gravity = Gravity.END or Gravity.CENTER_VERTICAL
-            add(TextKey(this@MainActivity, "Copiar", "Copiar la selección en la laptop", onTap = { typed(KEY_COPY) }))
-            add(TextKey(this@MainActivity, "Pegar", "Pegar en la laptop", onTap = { typed(KEY_PASTE) }))
+
+        // Sub-barra desplegable de teclas rapidas y modificadores (oculta por defecto: 0 espacio desperdiciado).
+        val quickKeysRow = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addKey(TextKey(this@MainActivity, "Esc", "Escape", onTap = { typed(KEY_ESC) }))
+            addKey(TextKey(this@MainActivity, "Tab", "Tabulador", onTap = { typed(KEY_TAB) }))
+            addKey(superButton)
+            addKey(ctrl)
+            addKey(alt)
+            addKey(shift)
+            addIcon(arrow("Flecha izquierda", KEY_LEFT, 0f))
+            addIcon(arrow("Flecha abajo", KEY_DOWN, 270f))
+            addIcon(arrow("Flecha arriba", KEY_UP, 90f))
+            addIcon(arrow("Flecha derecha", KEY_RIGHT, 180f))
+            addKey(TextKey(this@MainActivity, "Copiar", "Copiar la selección en la laptop", onTap = { typed(KEY_COPY) }))
+            addKey(TextKey(this@MainActivity, "Pegar", "Pegar en la laptop", onTap = { typed(KEY_PASTE) }))
         }
-        // Teclas: una fila si hay ancho, una por grupo si no.
-        val keys = LinearLayout(this).apply {
-            gravity = Gravity.END
-            addView(rowB)
-            addView(rowC)
-            addView(rowD)
-        }
-        val bar = LinearLayout(this).apply {
-            setBackgroundColor(C_SURFACE)
-            addView(rowA)
-            addView(keys)
-        }
-        this.bar = bar
-        // Con la barra oculta queda solo este boton flotante, en la esquina, para volver a mostrarla.
-        showBar = IconButton(this, R.drawable.ic_chevron, "Mostrar controles") { barVisible(true) }.apply {
-            rotation = 180f
-            alpha = 0.7f
+        keysDeck = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            background = glassPanel(16f)
+            elevation = 6f * dp
+            setPadding(gap / 2, gap / 4, gap / 2, gap / 4)
             visibility = View.GONE
+            addView(quickKeysRow)
         }
-        // Angosto (vertical): estado / flechas / teclas. Medio: estado / flechas + teclas. Ancho: todo en una fila.
-        var layoutW = -1
-        bar.addOnLayoutChangeListener { _, l, _, r, _, _, _, _, _ ->
-            if (r - l != layoutW) bar.post {
-                layoutW = r - l
-                val oneRow = layoutW >= ONE_ROW_DP * dp
-                val keysInRow = layoutW >= WIDE_DP * dp
-                val wrap = LinearLayout.LayoutParams.WRAP_CONTENT
-                val match = LinearLayout.LayoutParams.MATCH_PARENT
-                bar.orientation = if (oneRow) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
-                keys.orientation = if (keysInRow) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
-                rowA.layoutParams = if (oneRow) LinearLayout.LayoutParams(0, wrap, 1f) else LinearLayout.LayoutParams(match, wrap)
-                keys.layoutParams = if (oneRow) LinearLayout.LayoutParams(wrap, wrap) else LinearLayout.LayoutParams(match, wrap).apply { topMargin = gap }
-                rowB.layoutParams = LinearLayout.LayoutParams(if (keysInRow) wrap else match, wrap)
-                rowC.layoutParams = LinearLayout.LayoutParams(if (keysInRow) wrap else match, wrap).apply { if (!keysInRow) topMargin = gap }
-                rowD.layoutParams = LinearLayout.LayoutParams(if (keysInRow) wrap else match, wrap).apply { if (!keysInRow) topMargin = gap }
+
+        // Capsula flotante minimalista cuando la barra esta oculta: punto de estado + abrir controles.
+        val pillChevron = android.widget.ImageView(this).apply {
+            setImageResource(R.drawable.ic_chevron)
+            rotation = 180f
+            imageTintList = android.content.res.ColorStateList.valueOf(C_TEXT)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        showBar = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            background = glassPanel(24f, C_GLASS_PILL)
+            elevation = 8f * dp
+            minimumHeight = target
+            setPadding(2 * gap, 0, gap + gap / 2, 0)
+            contentDescription = "Mostrar controles"
+            tooltipText = "Mostrar controles"
+            visibility = View.GONE
+            addView(pillDot, LinearLayout.LayoutParams(dotSize, dotSize).apply { marginEnd = gap })
+            addView(pillChevron, LinearLayout.LayoutParams((20f * dp).toInt(), (20f * dp).toInt()))
+            setOnClickListener {
+                performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
+                barVisible(true)
             }
         }
 
@@ -266,14 +304,14 @@ class MainActivity : Activity() {
             addView(hintBody)
         }
         // El video va detras del pad: los gestos siguen llegando al PadView igual que sin video.
+        // stage ocupa siempre el 100% de la pantalla: mostrar u ocultar controles jamas redimensiona el video.
         stage = FrameLayout(this).apply {
             setBackgroundColor(C_BG)
             addView(hint)
             addView(video, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.CENTER))
             addView(pad)
-            addView(showBar, FrameLayout.LayoutParams(target, target, Gravity.TOP or Gravity.END).apply { setMargins(gap, gap, gap, gap) })
         }
-        // Giro (o cualquier cambio de tamano del area): se pide el video otra vez con el tamano nuevo.
+        // Giro (o cualquier cambio real de pantalla): se pide el video otra vez con el tamano nuevo.
         // Va por layout y no por onConfigurationChanged, que en este telefono no llego al girar.
         stage.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
             if (r - l != or - ol || b - t != ob - ot) stage.post {
@@ -286,27 +324,48 @@ class MainActivity : Activity() {
             }
         }
         fieldRow = FrameLayout(this).apply {
-            setBackgroundColor(C_SURFACE)
-            setPadding(gap, 0, gap, gap)
-            addView(field)
+            visibility = View.GONE
+            addView(field, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT))
         }
-        setContentView(LinearLayout(this).apply {
+        val overlayBar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(bar)
-            addView(fieldRow)
-            addView(View(this@MainActivity).apply { setBackgroundColor(C_BORDER) }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1))
-            addView(stage, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-        })
-        fieldRow.visibility = View.GONE
+            addView(mainDock, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            addView(keysDeck, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = gap })
+        }
+        bar = overlayBar
 
-        // La barra respeta el recorte de la camara; el area tactil si llega a los bordes.
-        bar.setOnApplyWindowInsetsListener { v, insets ->
+        val root = FrameLayout(this).apply {
+            addView(stage, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+            addView(bar, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP))
+            addView(showBar, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END))
+            addView(fieldRow, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
+            addView(keyboardToggle, FrameLayout.LayoutParams(fabSize, fabSize, Gravity.BOTTOM or Gravity.END))
+        }
+        setContentView(root)
+
+        fun updateBottomControls() {
+            val b = maxOf(imeH, safeBottom) + gap
+            (keyboardToggle.layoutParams as FrameLayout.LayoutParams).setMargins(safeLeft, gap, safeRight, b)
+            keyboardToggle.requestLayout()
+            (fieldRow.layoutParams as FrameLayout.LayoutParams).setMargins(safeLeft, gap, safeRight + fabSize + gap, b)
+            fieldRow.requestLayout()
+        }
+
+        // Los controles flotantes respetan el recorte de la camara; el area tactil y video llegan a todos los bordes.
+        root.setOnApplyWindowInsetsListener { v, insets ->
             val c = insets.displayCutout
-            v.setPadding(gap + (c?.safeInsetLeft ?: 0), gap + (c?.safeInsetTop ?: 0), gap + (c?.safeInsetRight ?: 0), gap)
+            safeLeft = gap + (c?.safeInsetLeft ?: 0)
+            val safeT = gap + (c?.safeInsetTop ?: 0)
+            safeRight = gap + (c?.safeInsetRight ?: 0)
+            safeBottom = c?.safeInsetBottom ?: 0
+            bar.setPadding(safeLeft, safeT, safeRight, 0)
+            (showBar.layoutParams as FrameLayout.LayoutParams).setMargins(safeLeft, safeT, safeRight, gap)
+            showBar.requestLayout()
+            updateBottomControls()
             insets
         }
 
-        // Con el teclado abierto el video se acomoda en el espacio que queda arriba.
+        // Con el teclado abierto el video se acomoda en el espacio que queda arriba y la barra de texto sube con el teclado.
         window.decorView.setOnApplyWindowInsetsListener { v, insets ->
             val h = insets.getInsets(WindowInsets.Type.ime()).bottom
             if (h != imeH) {
@@ -316,6 +375,7 @@ class MainActivity : Activity() {
                     imeWasOpen = false
                     if (keyboardToggle.isOn) keyboardToggle.isOn = false
                 }
+                updateBottomControls()
                 fitVideo()
                 if (h > 0 && zoom > 1f) focusTapAboveKeyboard()
                 // El monitor del telefono se encoge a lo que queda visible sobre el teclado: las
@@ -332,13 +392,30 @@ class MainActivity : Activity() {
             p.getString("host", "")!!, p.getInt("port", DEFAULT_PORT), key, p.getString("name", "")!!,
             p.getString("alt", "")!!.split(',').filter { it.isNotEmpty() },
         )
+        notifSync = p.getBoolean("notif_sync", false)
+        keepMonitor = p.getBoolean("keep_monitor", false)
+        NotifBridge.enabled = notifSync
+        NotifBridge.keepMonitor = keepMonitor
+        if (notifSync) bellToggle.isOn = true
+        if (keepMonitor) pinToggle.isOn = true
+        NotifBridge.onKeepMonitorChanged = { on ->
+            runOnUiThread {
+                keepMonitor = on
+                if (pinToggle.isOn != on) pinToggle.isOn = on
+            }
+        }
         showStatus(false)
         handleIntent(intent)
     }
 
     private fun showKeyboard(on: Boolean) {
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-        fieldRow.visibility = if (on) View.VISIBLE else View.GONE
+        keyboardToggle.background = glassPanel(
+            18f,
+            if (on) C_PRIMARY_BG else C_GLASS,
+            if (on) C_GLASS_BORDER_ACTIVE else C_GLASS_BORDER,
+        )
+        fieldRow.animateOverlay(on, 12f)
         if (on) {
             field.requestFocus()
             field.post { imm.showSoftInput(field, 0) }
@@ -346,6 +423,10 @@ class MainActivity : Activity() {
             imm.hideSoftInputFromWindow(field.windowToken, 0)
             field.reset()
         }
+    }
+
+    private fun showKeysDeck(on: Boolean) {
+        keysDeck.animateOverlay(on, -8f)
     }
 
     /** Modo movil: toque directo sobre el video y monitor con mas zoom. Modo mouse: todo relativo. */
@@ -392,8 +473,8 @@ class MainActivity : Activity() {
     }
 
     private fun barVisible(visible: Boolean) {
-        bar.visibility = if (visible) View.VISIBLE else View.GONE
-        showBar.visibility = if (visible) View.GONE else View.VISIBLE
+        bar.animateOverlay(visible, -14f)
+        showBar.animateOverlay(!visible, -10f)
     }
 
     private fun typed(s: String) {
@@ -537,20 +618,81 @@ class MainActivity : Activity() {
             it.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             it.hide(WindowInsets.Type.systemBars())
         }
-        wifiLock.acquire()
+        if (!wifiLock.isHeld) wifiLock.acquire()
         startLink()
     }
 
     override fun onPause() {
         resumed = false
+        stage.removeCallbacks(resize)
+        wsDialog?.dismiss()
+        wsDialog = null
+        wsPending = false
         mods.forEach { it.isOn = false }
         stopLink()
-        wifiLock.release()
+        if (wifiLock.isHeld) wifiLock.release()
         super.onPause()
+    }
+
+    private fun setNotifSync(on: Boolean) {
+        val changed = on != notifSync
+        notifSync = on
+        NotifBridge.enabled = on
+        getPreferences(MODE_PRIVATE).edit().putBoolean("notif_sync", on).apply()
+        if (on) {
+            NotifBridge.ensureChannels(this)
+            if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 101)
+            }
+            if (changed && !hasNotifListenerAccess(this)) {
+                AlertDialog.Builder(this)
+                    .setTitle("Notificaciones unificadas")
+                    .setMessage("Para enviar las notificaciones del teléfono a la PC, activa el acceso a notificaciones para S Pen Mouse.")
+                    .setPositiveButton("Abrir ajustes") { _, _ ->
+                        startActivity(Intent(android.provider.Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                    }
+                    .setNegativeButton("Solo recibir de la PC", null)
+                    .show()
+            }
+            if (pairing != null) {
+                SyncService.send(this, if (resumed) SyncService.ACTION_PAUSE_LINK else SyncService.ACTION_RESUME_LINK)
+            }
+        } else if (!keepMonitor) {
+            SyncService.send(this, SyncService.ACTION_STOP)
+        } else if (pairing != null) {
+            SyncService.send(this, if (resumed) SyncService.ACTION_PAUSE_LINK else SyncService.ACTION_RESUME_LINK)
+        }
+    }
+
+    private fun setKeepMonitor(on: Boolean) {
+        keepMonitor = on
+        NotifBridge.keepMonitor = on
+        getPreferences(MODE_PRIVATE).edit().putBoolean("keep_monitor", on).apply()
+        link?.sendText(KEEP_VIRTUAL + (if (on) "1;" else "0;"))
+        if (on) {
+            NotifBridge.ensureChannels(this)
+            if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 102)
+            }
+            if (pairing != null) {
+                SyncService.send(this, if (resumed) SyncService.ACTION_PAUSE_LINK else SyncService.ACTION_RESUME_LINK)
+            }
+        } else if (!notifSync) {
+            SyncService.send(this, SyncService.ACTION_STOP)
+        } else if (pairing != null) {
+            SyncService.send(this, if (resumed) SyncService.ACTION_PAUSE_LINK else SyncService.ACTION_RESUME_LINK)
+        }
+    }
+
+    private fun setScreenOff(on: Boolean) {
+        if (screenOff == on) return
+        screenOff = on
+        link?.sendText(SCREEN_OFF + (if (on) "1;" else "0;"))
     }
 
     private fun startLink() {
         val p = pairing ?: return
+        if (NotifBridge.needsBackgroundService) SyncService.send(this, SyncService.ACTION_PAUSE_LINK)
         lateinit var l: Link
         val prefs = getPreferences(MODE_PRIVATE)
         l = Link(
@@ -561,8 +703,23 @@ class MainActivity : Activity() {
             onClip = { text -> runOnUiThread { if (link === l) setPhoneClipboard(text) } },
             onMac = { mac -> prefs.edit().putStringSet("macs", prefs.getStringSet("macs", emptySet()).orEmpty() + mac).apply() },
             onIme = { open -> runOnUiThread { if (link === l && open && !keyboardToggle.isOn) keyboardToggle.isOn = true } },
-        ) { connected -> runOnUiThread { if (link === l) showStatus(connected) } }
+            onNotif = { id, app, title, body, icon -> NotifBridge.onPcNotif(this, id, app, title, body, icon) },
+            onNotifRemoved = { id -> NotifBridge.onPcNotifRemoved(this, id) },
+            onScreenOff = { off ->
+                runOnUiThread {
+                    if (link === l) {
+                        screenOff = off
+                        if (screenOffToggle.isOn != off) screenOffToggle.isOn = off
+                    }
+                }
+            },
+        ) { connected ->
+            if (connected && keepMonitor) l.sendText("${KEEP_VIRTUAL}1;")
+            if (connected && screenOff) l.sendText("${SCREEN_OFF}1;")
+            runOnUiThread { if (link === l) showStatus(connected) }
+        }
         link = l
+        NotifBridge.attachForeground(l)
         pad.link = l
         l.start()
         syncScreen()
@@ -570,10 +727,14 @@ class MainActivity : Activity() {
 
     private fun stopLink() {
         pad.link = null
-        link?.stop()
+        link?.let {
+            NotifBridge.detachForeground(it)
+            it.stop()
+        }
         link = null
         syncScreen()
         showStatus(false)
+        if (NotifBridge.needsBackgroundService && pairing != null) SyncService.send(this, SyncService.ACTION_RESUME_LINK)
     }
 
     private fun showStatus(connected: Boolean) {
@@ -584,9 +745,15 @@ class MainActivity : Activity() {
             connected -> "Conectado"
             else -> "Sin conexión"
         }
-        statusDot.background = GradientDrawable().apply {
+        val dotColor = if (p == null) C_MUTED else if (connected) C_OK else C_WARN
+        val dotBg = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
-            setColor(if (p == null) C_MUTED else if (connected) C_OK else C_WARN)
+            setColor(dotColor)
+        }
+        statusDot.background = dotBg
+        pillDot.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(dotColor)
         }
         hintTitle.text = if (p == null) "Sin emparejar" else "Touchpad"
         hintBody.text =
@@ -615,7 +782,10 @@ class MainActivity : Activity() {
         if (resumed) {
             stopLink()
             startLink()
-        } else showStatus(false)
+        } else {
+            showStatus(false)
+            if (NotifBridge.needsBackgroundService) SyncService.send(this, SyncService.ACTION_RESUME_LINK)
+        }
     }
 
     private fun askUri() {

@@ -13,6 +13,9 @@ pub enum Seg<'a> {
     Mod(usize, bool), // index into MODS, down/up
     Scale(u32), // scale of the phone's monitor, in percent
     Clip(bool), // copy (false) or paste (true) with the shortcut the focused app uses
+    NotifClose(&'a str), // dismiss a notification by id
+    KeepVirtual(bool), // keep virtual monitor alive without video stream
+    ScreenOff(bool), // blank physical displays on the PC while keeping virtual monitor alive
 }
 
 /// U+0008 / U+000A / U+0009 and the U+E0xx codes of section 8 become keys, in order with the text.
@@ -43,8 +46,8 @@ pub fn segments(s: &str) -> Vec<Seg<'_>> {
             }
             '\u{e020}' => Some(Seg::Lend(None)),
             '\u{e021}' | '\u{e025}' | '\u{e028}' => None, // list / MAC / clipboard request: answered by the UDP loop
-            '\u{e022}'..='\u{e024}' => {
-                // U+E022 <workspace id> ';', U+E023 <window address> ';', U+E024 <scale percent> ';'
+            '\u{e022}'..='\u{e024}' | '\u{e02d}' | '\u{e02e}' | '\u{e02f}' => {
+                // U+E022 <workspace id> ';', U+E023 <window address> ';', U+E024 <scale percent> ';', U+E02D <notif id> ';', U+E02E <0|1> ';', U+E02F <0|1> ';'
                 let stop = s[end..].find(';').map_or(s.len(), |n| end + n);
                 let arg = &s[end..stop];
                 end = (stop + 1).min(s.len());
@@ -52,6 +55,9 @@ pub fn segments(s: &str) -> Vec<Seg<'_>> {
                 match c {
                     '\u{e022}' => arg.parse().ok().map(|id| Seg::Lend(Some(id))),
                     '\u{e023}' => Some(Seg::Window(arg)),
+                    '\u{e02d}' => (!arg.is_empty()).then_some(Seg::NotifClose(arg)),
+                    '\u{e02e}' => Some(Seg::KeepVirtual(arg == "1")),
+                    '\u{e02f}' => Some(Seg::ScreenOff(arg == "1")),
                     _ => arg.parse().ok().map(Seg::Scale),
                 }
             }
@@ -81,6 +87,9 @@ pub fn describe(s: &str) -> String {
             Seg::Window(a) => format!("Window({a})"),
             Seg::Scale(p) => format!("Scale({p})"),
             Seg::Clip(paste) => if *paste { "Paste" } else { "Copy" }.to_string(),
+            Seg::NotifClose(id) => format!("NotifClose({id})"),
+            Seg::KeepVirtual(on) => format!("KeepVirtual({on})"),
+            Seg::ScreenOff(on) => format!("ScreenOff({on})"),
             Seg::Mod(i, d) => format!("{}{}", MODS[*i].0, if *d { '+' } else { '-' }),
         })
         .collect();
@@ -107,6 +116,7 @@ fn wtype(args: &[&str], stdin: Option<&str>) {
 }
 
 const CLIP_MAX: usize = 256 * 1024;
+const NOTIF_MAX: usize = 8192;
 #[cfg(any(target_os = "linux", test))]
 const TERMINALS: [&str; 9] = ["kitty", "foot", "alacritty", "wezterm", "ghostty", "konsole", "terminal", "xterm", "tilix"];
 
@@ -132,11 +142,12 @@ pub struct Typist {
     kbd: Option<crate::input::Keyboard>, // None in --dry-run
     held: [bool; 4],
     clip: Option<String>, // clipboard text being received (it can span several TEXT packets)
+    notif: Option<String>, // phone notification being received (U+E02B..U+E02C)
 }
 
 impl Typist {
     pub fn new(kbd: Option<crate::input::Keyboard>) -> Typist {
-        Typist { kbd, held: [false; 4], clip: None }
+        Typist { kbd, held: [false; 4], clip: None, notif: None }
     }
 
     pub fn any_held(&self) -> bool {
@@ -152,7 +163,7 @@ impl Typist {
     }
 
     /// Blocks until everything is typed; call it from the typing thread only.
-    /// Between U+E029 and U+E02A the text is the phone's clipboard: it is stored, never typed.
+    /// Between U+E029 and U+E02A the text is the phone's clipboard; between U+E02B and U+E02C it is a phone notification.
     pub fn type_text(&mut self, mut s: &str) {
         loop {
             if let Some(buf) = self.clip.as_mut() {
@@ -163,14 +174,37 @@ impl Typist {
                 let Some(rest) = rest else { return };
                 crate::clip::set(&self.clip.take().unwrap());
                 s = rest;
+                continue;
             }
-            match s.split_once('\u{e029}') {
-                Some((before, rest)) => {
-                    self.type_plain(before);
-                    self.clip = Some(String::new());
-                    s = rest;
+            if let Some(buf) = self.notif.as_mut() {
+                let (data, rest) = s.split_once('\u{e02c}').map_or((s, None), |(d, r)| (d, Some(r)));
+                if buf.len() + data.len() <= NOTIF_MAX {
+                    buf.push_str(data);
                 }
-                None => return self.type_plain(s),
+                let Some(rest) = rest else { return };
+                crate::notif::show(&self.notif.take().unwrap());
+                s = rest;
+                continue;
+            }
+            let clip_at = s.find('\u{e029}');
+            let notif_at = s.find('\u{e02b}');
+            match (clip_at, notif_at) {
+                (Some(c), Some(n)) if c < n => {
+                    self.type_plain(&s[..c]);
+                    self.clip = Some(String::new());
+                    s = &s[c + '\u{e029}'.len_utf8()..];
+                }
+                (Some(c), None) => {
+                    self.type_plain(&s[..c]);
+                    self.clip = Some(String::new());
+                    s = &s[c + '\u{e029}'.len_utf8()..];
+                }
+                (_, Some(n)) => {
+                    self.type_plain(&s[..n]);
+                    self.notif = Some(String::new());
+                    s = &s[n + '\u{e02b}'.len_utf8()..];
+                }
+                (None, None) => return self.type_plain(s),
             }
         }
     }
@@ -219,6 +253,9 @@ impl Typist {
                         self.wtype(&["-M", "ctrl", "-k", key], None);
                     }
                 }
+                Seg::NotifClose(id) => crate::notif::close(id),
+                Seg::KeepVirtual(on) => crate::stream::set_keep_virtual(on),
+                Seg::ScreenOff(on) => crate::display::set_blank(on),
                 Seg::Text(t) => self.wtype(&["-"], Some(t)),
             }
         }
@@ -333,6 +370,9 @@ impl Typist {
                         crate::macos::key(kc, FLAG_CMD);
                     }
                 }
+                Seg::NotifClose(id) => crate::notif::close(id),
+                Seg::KeepVirtual(on) => crate::stream::set_keep_virtual(on),
+                Seg::ScreenOff(on) => crate::display::set_blank(on),
                 Seg::Text(t) => {
                     if self.kbd.is_some() {
                         if self.held[0] || self.held[1] || self.held[2] {
@@ -370,6 +410,12 @@ mod tests {
         assert_eq!(segments("a\u{e021}\u{e022}11;b\u{e020}\u{e022}x;"), vec![Text("a"), Lend(Some(11)), Text("b"), Lend(None)]);
         assert_eq!(segments("\u{e023}55a1;x"), vec![Window("55a1"), Text("x")]);
         assert_eq!(segments("\u{e026}\u{e027}"), vec![Clip(false), Clip(true)]);
+        assert_eq!(segments("\u{e02d}pc:42;a"), vec![NotifClose("pc:42"), Text("a")]);
+        assert_eq!(describe("\u{e02d}pc:42;"), "NotifClose(pc:42)");
+        assert_eq!(segments("\u{e02e}1;\u{e02e}0;"), vec![KeepVirtual(true), KeepVirtual(false)]);
+        assert_eq!(describe("\u{e02e}1;"), "KeepVirtual(true)");
+        assert_eq!(segments("\u{e02f}1;\u{e02f}0;"), vec![ScreenOff(true), ScreenOff(false)]);
+        assert_eq!(describe("\u{e02f}1;"), "ScreenOff(true)");
         assert!(is_terminal("Window 55a -> x:\n\tclass: kitty\n\ttitle: ~\n"));
         assert!(!is_terminal("Window 55a -> x:\n\tclass: google-chrome\n"));
         assert_eq!(describe("-x \"q\"\n\u{8}fin"), r#""-x \"q\"" Return BackSpace "fin""#);

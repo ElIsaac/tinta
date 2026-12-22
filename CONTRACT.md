@@ -183,6 +183,15 @@ convertida por el teclado de Samsung) y el receptor lo teclea en la ventana enfo
   flujo de TEXT (puede ocupar varios paquetes; nunca se teclea). Laptop -> telefono: WSLIST con
   texto `clip TAB k TAB n TAB trozo`, k de 1 a n; el telefono lo arma al recibir los n en orden.
   La laptop lo manda cada vez que cambia su portapapeles y cuando el telefono lo pide con U+E028.
+- Notificaciones unificadas (bidireccional). Telefono -> laptop: U+E02B, `<id> TAB <app> TAB <titulo> TAB <cuerpo>`
+  y U+E02C dentro del flujo de TEXT (puede ocupar varios paquetes; nunca se teclea); al descartar una
+  notificacion en el telefono se manda U+E02D seguido de `<id>` y `;`. Laptop -> telefono: WSLIST con
+  `notif TAB <id> TAB <app> TAB <titulo> TAB <cuerpo>` al aparecer o actualizarse una notificacion, y
+  `notif_rm TAB <id>` al cerrarse. Las notificaciones reflejadas llevan marca de origen para evitar bucles.
+  Icono (opcional): justo antes de cada `notif` la laptop puede mandar `icon TAB <id> TAB k TAB n TAB trozo`,
+  k de 1 a n (n <= 16), con el mismo `<id>`; los trozos (hasta 1000 caracteres) unidos son el base64 estandar de
+  un WebP de hasta 96x96. El telefono lo arma al recibir los n en orden y lo usa solo en el `notif` con ese
+  `<id>`; si falta algun trozo, la notificacion se muestra sin icono.
 - Despertar: U+E025 pide la MAC con la que hay que despertar a la laptop en esta red; llega en
   un WSLIST cuyo texto es `mac TAB aa:bb:cc:dd:ee:ff`. Desconectado, el telefono manda cada
   segundo el HELLO tambien por broadcast (la IP de la laptop cambia de una red a otra; vale la
@@ -233,7 +242,11 @@ del telefono).
   `x,y` normalizados sobre el rectangulo del video; el dedo en contacto es un toque de pantalla
   tactil (dispositivo uinput aparte) y el lapiz una tableta absoluta. El receptor ata ambos al
   monitor del telefono. U+E024 seguido de la escala en porcentaje y `;` fija la escala de ese
-  monitor desde el siguiente STREAM (el modo movil pide mas zoom).
+  monitor desde el siguiente STREAM (el modo movil pide mas zoom). U+E02E seguido de `1;` mantiene
+  vivo el monitor virtual aunque se cierre el TCP de video (para ahorrar datos en segundo plano
+  mientras sigan llegando HELLOs); `0;` restaura el cierre automatico. U+E02F seguido de `1;` apaga
+  los monitores fisicos de la PC por DPMS manteniendo vivo `spenmouse` (pulsar el teclado fisico de
+  la laptop, desconectar o mandar `0;` los vuelve a encender y avisa con `screen_off TAB 0` via WSLIST).
 
 ## 10. Vectores de prueba v2
 

@@ -5,12 +5,13 @@ import android.media.MediaFormat
 import android.util.Log
 import android.view.Surface
 import java.io.IOException
-import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 
 private const val TAG = "spenmouse"
 private const val CONNECT_MS = 2000
+private const val READ_TIMEOUT_MS = 2000
 private const val RETRY_MS = 500L
 private const val INPUT_WAIT_US = 10_000L
 private const val OUTPUT_WAIT_US = 50_000L
@@ -66,15 +67,28 @@ class Screen(
         try {
             if (!running) return
             s.tcpNoDelay = true
+            s.soTimeout = READ_TIMEOUT_MS
             s.connect(InetSocketAddress(link.host, pairing.port), CONNECT_MS)
             // El seq se pide ya conectado: un STATE posterior que llegue antes invalida el STREAM.
             s.getOutputStream().write(link.streamRequest(w, h) ?: return)
             val records = RecordReader(hexToBytes(pairing.key), s.getInputStream())
-            val first = records.next() // sin respuesta valida no vale la pena crear el decodificador
+            val first = readNext(records) ?: return // sin respuesta valida no vale la pena crear el decodificador
             decode(records, first)
         } finally {
             s.close()
         }
+    }
+
+    /** Lee el siguiente registro; tolera timeouts en pantallas estaticas mientras siga vivo el Link. */
+    private fun readNext(records: RecordReader): ByteArray? {
+        while (running) {
+            try {
+                return records.next()
+            } catch (e: SocketTimeoutException) {
+                if (!link.isConnected) throw IOException("sin conexion con el receptor", e)
+            }
+        }
+        return null
     }
 
     private fun decode(records: RecordReader, first: ByteArray) {
@@ -105,11 +119,14 @@ class Screen(
                 }
             }
             split.feed(first)
-            while (running) split.feed(records.next())
+            while (running) {
+                val next = readNext(records) ?: break
+                split.feed(next)
+            }
         } finally {
             try {
                 drain?.interrupt()
-                drain?.join()
+                drain?.join(500)
             } catch (e: InterruptedException) {
                 // stop() interrumpe este hilo; el otro sale solo al fallar su siguiente llamada
             }

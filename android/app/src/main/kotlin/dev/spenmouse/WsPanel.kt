@@ -37,7 +37,7 @@ private class WsPreview(context: Context, private val ws: Workspace) : View(cont
         style = Paint.Style.STROKE
         strokeWidth = dp
     }
-    private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val text = android.text.TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = C_MUTED
         textSize = 10 * resources.displayMetrics.scaledDensity
         textAlign = Paint.Align.CENTER
@@ -69,7 +69,7 @@ private class WsPreview(context: Context, private val ws: Workspace) : View(cont
             if (rr - l < 2 * dp || b - t < 2 * dp) continue
             c.drawRoundRect(l, t, rr, b, r, r, fill)
             c.drawRoundRect(l, t, rr, b, r, r, edge)
-            val name = TextUtils.ellipsize(win.app, android.text.TextPaint(text), rr - l - 4 * dp, TextUtils.TruncateAt.END)
+            val name = TextUtils.ellipsize(win.app, text, rr - l - 4 * dp, TextUtils.TruncateAt.END)
             if (name.length >= 2 && b - t > text.textSize * 1.4f) {
                 c.drawText(name, 0, name.length, (l + rr) / 2, (t + b) / 2 - (text.ascent() + text.descent()) / 2, text)
             }
@@ -179,7 +179,8 @@ fun Context.showWorkspacePanel(
         background = GradientDrawable().apply {
             val r = SHEET_RADIUS_DP * dp
             cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
-            setColor(C_SURFACE)
+            setColor(C_GLASS)
+            setStroke((1f * dp).toInt().coerceAtLeast(1), C_GLASS_BORDER)
         }
         addView(LinearLayout(this@showWorkspacePanel).apply {
             gravity = Gravity.CENTER_VERTICAL
