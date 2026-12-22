@@ -644,6 +644,12 @@ fn notif_daemon_owner() -> Option<String> {
     (!owner.is_empty()).then(|| owner.to_string())
 }
 
+/// Returns and close signals are complete at their id; waiting for the next header would hold back the last notification.
+#[cfg(any(target_os = "linux", test))]
+fn is_complete(block: &[String]) -> bool {
+    matches!(block, [header, .., last] if !header.starts_with("method call ") && is_msg_header(header) && last.starts_with("   uint32 "))
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn is_msg_header(line: &str) -> bool {
     line.starts_with("method call ")
@@ -735,6 +741,9 @@ pub fn watch(on_event: impl Fn(Event, &mut dyn FnMut() -> Vec<String>) + Send + 
                 flush(&mut block);
             }
             block.push(line);
+            if is_complete(&block) {
+                flush(&mut block);
+            }
         }
         flush(&mut block);
     });
@@ -950,5 +959,15 @@ mod tests {
         );
         assert_eq!(parse_phone_payload("\tApp\tTitle\tBody"), None);
         assert_eq!(parse_phone_payload("id\tApp\t\t"), None);
+    }
+
+    #[test]
+    fn returns_and_closes_complete_at_their_id() {
+        let done = |lines: &[&str]| is_complete(&lines.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(done(&["method return time=1.0 reply_serial=42", "   uint32 104"]));
+        assert!(done(&["signal time=1.0 member=NotificationClosed", "   uint32 104"]));
+        assert!(!done(&["method return time=1.0 reply_serial=42"]));
+        assert!(!done(&["method call time=1.0 member=Notify", "   string \"kitty\"", "   uint32 0"]));
+        assert!(!done(&["   uint32 2"])); // the close reason, left over after its signal was handled
     }
 }
