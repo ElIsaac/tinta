@@ -1,8 +1,10 @@
 mod clip;
+mod display;
 mod engine;
 mod input;
 #[cfg(target_os = "macos")]
 mod macos;
+mod notif;
 mod proto;
 mod status;
 mod stream;
@@ -333,10 +335,19 @@ fn run(port: u16, sens: f32, dry: bool, screen: stream::Screen, scale: String) -
                 Ok(t) => typist.type_text(&t),
                 // a phone that vanished must not leave a modifier held on the laptop
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if seen_typist.lock().unwrap().elapsed() > Duration::from_secs(3) {
+                    let silent = seen_typist.lock().unwrap().elapsed();
+                    if silent > Duration::from_secs(3) {
                         status::phone(""); // the phone stopped saying HELLO
                     }
-                    if typist.any_held() && seen_typist.lock().unwrap().elapsed() > Duration::from_secs(3) {
+                    if silent > Duration::from_secs(30) && stream::keep_virtual() {
+                        stream::set_keep_virtual(false);
+                        eprintln!("failsafe: no HELLO for 30 s, released kept virtual monitor");
+                    }
+                    if silent > Duration::from_secs(30) && display::is_blanked() {
+                        display::restore();
+                        eprintln!("failsafe: no HELLO for 30 s, restored physical displays");
+                    }
+                    if typist.any_held() && silent > Duration::from_secs(3) {
                         typist.release_all();
                         eprintln!("failsafe: no HELLO for 3 s, released the modifiers");
                     }
@@ -350,9 +361,15 @@ fn run(port: u16, sens: f32, dry: bool, screen: stream::Screen, scale: String) -
     // Shared clipboard: every change on the laptop goes to the phone that is connected.
     let phone_addr: Arc<Mutex<Option<std::net::SocketAddr>>> = Arc::new(Mutex::new(None));
     let send_clip: Arc<dyn Fn(String) + Send + Sync> = {
-        let (out, kws, engine, phone) = (sock.try_clone()?, kws.clone(), shared.clone(), phone_addr.clone());
+        let (out, kws, engine, phone, seen) = (sock.try_clone()?, kws.clone(), shared.clone(), phone_addr.clone(), seen.clone());
         Arc::new(move |text: String| {
+            if seen.lock().unwrap().elapsed() > Duration::from_secs(3) {
+                return;
+            }
             let (Some(to), session) = (*phone.lock().unwrap(), engine.lock().unwrap().session()) else { return };
+            if session == 0 {
+                return;
+            }
             for part in clip::packets(&text) {
                 let _ = out.send_to(&proto::wslist(&kws, next_ws_seq(), session, &part), to);
             }
@@ -361,6 +378,33 @@ fn run(port: u16, sens: f32, dry: bool, screen: stream::Screen, scale: String) -
     if !dry {
         let send = send_clip.clone();
         clip::watch(move |text| send(text));
+        {
+            let (out, kws, engine, phone, seen) = (sock.try_clone()?, kws.clone(), shared.clone(), phone_addr.clone(), seen.clone());
+            notif::watch(move |ev, icon| {
+                if seen.lock().unwrap().elapsed() > Duration::from_secs(3) {
+                    return;
+                }
+                let (Some(to), session) = (*phone.lock().unwrap(), engine.lock().unwrap().session()) else { return };
+                if session == 0 {
+                    return;
+                }
+                // The locks above are already released: icon() may take seconds converting.
+                for part in icon() {
+                    let _ = out.send_to(&proto::wslist(&kws, next_ws_seq(), session, &part), to);
+                }
+                let wire = notif::encode_event(&ev);
+                let _ = out.send_to(&proto::wslist(&kws, next_ws_seq(), session, &wire), to);
+            });
+        }
+        {
+            let (out, kws, engine, phone) = (sock.try_clone()?, kws.clone(), shared.clone(), phone_addr.clone());
+            display::set_on_wake(Arc::new(move || {
+                let (Some(to), session) = (*phone.lock().unwrap(), engine.lock().unwrap().session()) else { return };
+                if session != 0 {
+                    let _ = out.send_to(&proto::wslist(&kws, next_ws_seq(), session, "screen_off\t0\n"), to);
+                }
+            }));
+        }
     }
     let mut urandom = File::open("/dev/urandom")?;
     let mut new_session = move || {

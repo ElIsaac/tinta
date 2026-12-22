@@ -2,6 +2,8 @@
 #[cfg(target_os = "linux")]
 use std::io::{BufRead, BufReader, Write};
 #[cfg(target_os = "linux")]
+use std::os::unix::process::CommandExt;
+#[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
@@ -66,7 +68,16 @@ pub fn packets(text: &str) -> Vec<String> {
 pub fn watch(on_change: impl Fn(String) + Send + 'static) {
     std::thread::spawn(move || {
         // wl-paste runs `echo` once per change: each line is one change
-        let child = Command::new("wl-paste").args(["-t", "text", "--watch", "echo"]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
+        let mut cmd = Command::new("wl-paste");
+        cmd.args(["-t", "text", "--watch", "echo"]).stdout(Stdio::piped()).stderr(Stdio::null());
+        // SAFETY: prctl(PR_SET_PDEATHSIG) is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                Ok(())
+            });
+        }
+        let child = cmd.spawn();
         let Ok(mut child) = child else {
             eprintln!("clipboard: wl-paste is not available, the clipboard will not be shared");
             return;

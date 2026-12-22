@@ -10,9 +10,13 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdout, Command, Stdio};
 #[cfg(target_os = "macos")]
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(target_os = "macos"))]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+const MAX_TCP_CONNS: usize = 8;
 
 #[allow(dead_code)]
 pub const VIRT: &str = "spenmouse";
@@ -67,6 +71,8 @@ pub struct Streams {
 
 /// Scale the phone asked for (U+E024), in percent; None = the --scale flag. Applies from the next STREAM.
 static SCALE: Mutex<Option<u32>> = Mutex::new(None);
+/// Keep the virtual monitor alive while the video stream is paused in background (U+E02E 1;/0;).
+static KEEP_VIRTUAL: AtomicBool = AtomicBool::new(false);
 
 pub fn set_scale(percent: u32) {
     // 0 = back to the --scale flag
@@ -74,6 +80,22 @@ pub fn set_scale(percent: u32) {
         *SCALE.lock().unwrap() = Some(percent).filter(|p| *p > 0);
     }
 }
+
+pub fn keep_virtual() -> bool {
+    KEEP_VIRTUAL.load(Ordering::Relaxed)
+}
+
+pub fn set_keep_virtual(on: bool) {
+    let was = KEEP_VIRTUAL.swap(on, Ordering::Relaxed);
+    if was && !on {
+        // Releasing keep-alive: if no stream is running right now, remove the idle virtual output.
+        if !HAS_ACTIVE.load(Ordering::Relaxed) {
+            remove_virtual();
+        }
+    }
+}
+
+static HAS_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Hyprland reads Lua here: the monitor rule goes in through `eval` before the output exists,
 /// so the output is born with the phone's size.
@@ -178,6 +200,7 @@ fn capture(output: &str) -> Command {
 #[cfg(target_os = "linux")]
 fn stop(cur: &mut Option<Active>) {
     if let Some(mut a) = cur.take() {
+        HAS_ACTIVE.store(false, Ordering::Relaxed);
         let _ = a.sock.shutdown(Shutdown::Both);
         let _ = a.child.kill();
         let _ = a.child.wait();
@@ -302,6 +325,7 @@ fn start_window_capture(pid: i32, wid: u32, w: u16, h: u16) -> io::Result<(Captu
 #[cfg(target_os = "macos")]
 fn stop(cur: &mut Option<Active>) {
     if let Some(a) = cur.take() {
+        HAS_ACTIVE.store(false, Ordering::Relaxed);
         let _ = a.sock.shutdown(Shutdown::Both);
         a.cap.stop();
         crate::macos::set_target_window(0);
@@ -324,6 +348,7 @@ impl Streams {
 
     /// Stop the capture and exit; the lock is held so no new capture can start meanwhile.
     pub fn shutdown(&self, code: i32) -> ! {
+        crate::display::restore();
         let mut cur = self.cur.lock().unwrap();
         stop(&mut cur);
         if matches!(self.screen, Screen::Virtual) {
@@ -337,10 +362,23 @@ impl Streams {
     }
 
     pub fn serve(self: Arc<Self>, listener: TcpListener) {
+        let active = Arc::new(AtomicUsize::new(0));
         for sock in listener.incoming().flatten() {
+            if active.fetch_add(1, Ordering::Relaxed) >= MAX_TCP_CONNS {
+                active.fetch_sub(1, Ordering::Relaxed);
+                continue;
+            }
             let st = self.clone();
+            let active = active.clone();
             // a thread per connection: a client that never sends its STREAM cannot hold up a real one
             std::thread::spawn(move || {
+                struct Guard(Arc<AtomicUsize>);
+                impl Drop for Guard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::Relaxed);
+                    }
+                }
+                let _guard = Guard(active);
                 if let Err(e) = st.handle(sock) {
                     eprintln!("stream: {e}");
                 }
@@ -390,6 +428,7 @@ impl Streams {
         eprintln!("stream {id}: {name} -> {} (phone {w}x{h})", peer.peer_addr()?);
         crate::status::stream(&name);
         *cur = Some(Active { id, sock: peer, child });
+        HAS_ACTIVE.store(true, Ordering::Relaxed);
         Ok((out, name, virt))
     }
 
@@ -480,6 +519,7 @@ impl Streams {
         let stopper = cap.handle();
         let key = WatchKey::Display(display_id);
         *cur = Some(Active { id, sock: peer, cap: stopper, key });
+        HAS_ACTIVE.store(true, Ordering::Relaxed);
         Ok((cap, key, virt))
     }
 
@@ -586,9 +626,10 @@ impl Streams {
             stop(&mut cur); // not replaced: the connection or the capture ended on its own
             if virt {
                 let st = self.clone();
+                let next_id = id + 1;
                 std::thread::spawn(move || {
                     std::thread::sleep(VIRT_GRACE);
-                    if st.cur.lock().unwrap().is_none() {
+                    if !keep_virtual() && st.ids.load(Ordering::Relaxed) == next_id && st.cur.lock().unwrap().is_none() {
                         remove_virtual();
                     }
                 });
@@ -596,9 +637,10 @@ impl Streams {
             #[cfg(target_os = "macos")]
             if matches!(self.screen, Screen::Window) {
                 let st = self.clone();
+                let next_id = id + 1;
                 std::thread::spawn(move || {
                     std::thread::sleep(VIRT_GRACE);
-                    if st.cur.lock().unwrap().is_none() {
+                    if st.ids.load(Ordering::Relaxed) == next_id && st.cur.lock().unwrap().is_none() {
                         restore_adapted_window();
                         *WANTED_WIN.lock().unwrap() = None;
                     }

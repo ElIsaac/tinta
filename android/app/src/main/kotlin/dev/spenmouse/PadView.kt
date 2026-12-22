@@ -73,6 +73,7 @@ class PadView(context: Context) : View(context) {
     var link: Link? = null
         set(value) {
             field = value
+            cancelTimers()
             tool = 0
             btn = 0
             pressure = 0
@@ -82,8 +83,26 @@ class PadView(context: Context) : View(context) {
             penBtnDown = false
             penHeld = false
             penTip = false
+            absLive = false
+            absLong = false
+            absTwo = false
+            absPinching = false
+            barMode = 0
+            wordClicks = 0
             reportSize()
         }
+
+    private fun cancelTimers() {
+        removeCallbacks(absRelease)
+        removeCallbacks(longPress)
+        removeCallbacks(wordPress)
+        removeCallbacks(wordRelease)
+        removeCallbacks(penHold)
+        removeCallbacks(penOut)
+        removeCallbacks(tapRelease)
+        removeCallbacks(tapPress)
+        removeCallbacks(rightRelease)
+    }
 
     private val slop = TAP_SLOP_DP * resources.displayMetrics.density
     private val wheelStep = WHEEL_STEP_DP * resources.displayMetrics.density
@@ -151,6 +170,11 @@ class PadView(context: Context) : View(context) {
         requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_POINTER)
     }
 
+    override fun onDetachedFromWindow() {
+        cancelTimers()
+        super.onDetachedFromWindow()
+    }
+
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) = reportSize()
 
     private fun reportSize() {
@@ -173,6 +197,7 @@ class PadView(context: Context) : View(context) {
     }
 
     private fun setXY(px: Float, py: Float) {
+        if (width <= 0 || height <= 0) return
         x = (px / width * 65535f).toInt().coerceIn(0, 65535)
         y = (py / height * 65535f).toInt().coerceIn(0, 65535)
     }

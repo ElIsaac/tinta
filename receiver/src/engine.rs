@@ -42,8 +42,11 @@ pub struct Frame {
 
 impl Frame {
     pub fn push(&mut self, kind: u16, code: u16, value: i32) {
-        self.ev[self.n] = Ev { kind, code, value };
-        self.n += 1;
+        debug_assert!(self.n < self.ev.len());
+        if self.n < self.ev.len() {
+            self.ev[self.n] = Ev { kind, code, value };
+            self.n += 1;
+        }
     }
     pub fn events(&self) -> &[Ev] {
         &self.ev[..self.n]

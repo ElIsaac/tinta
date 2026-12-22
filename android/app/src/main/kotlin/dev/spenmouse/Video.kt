@@ -10,6 +10,7 @@ import javax.crypto.spec.SecretKeySpec
 // Video de la seccion 9 de CONTRACT.md. Sin imports de Android: se prueba en la JVM.
 
 private const val RECORD_MAX = 1 shl 20
+private const val MAX_AU = 4 shl 20
 
 /** Lee `np` y luego registros cifrados de la respuesta a STREAM. */
 class RecordReader(key: ByteArray, input: InputStream) {
@@ -48,7 +49,8 @@ class AnnexB(private val onFrame: (data: ByteArray, len: Int) -> Unit) {
     private var auLen = 0
 
     fun feed(chunk: ByteArray) {
-        if (len + chunk.size > raw.size) raw = raw.copyOf(maxOf(raw.size * 2, len + chunk.size))
+        if (len + chunk.size > MAX_AU) throw IOException("NAL demasiado grande (${len + chunk.size} bytes)")
+        if (len + chunk.size > raw.size) raw = raw.copyOf(minOf(MAX_AU, maxOf(raw.size * 2, len + chunk.size)))
         System.arraycopy(chunk, 0, raw, len, chunk.size)
         len += chunk.size
         var i = scan
@@ -69,7 +71,8 @@ class AnnexB(private val onFrame: (data: ByteArray, len: Int) -> Unit) {
     }
 
     private fun nal(n: Int) {
-        if (auLen + 4 + n > au.size) au = au.copyOf(maxOf(au.size * 2, auLen + 4 + n))
+        if (auLen + 4 + n > MAX_AU) throw IOException("unidad de acceso demasiado grande (${auLen + 4 + n} bytes)")
+        if (auLen + 4 + n > au.size) au = au.copyOf(minOf(MAX_AU, maxOf(au.size * 2, auLen + 4 + n)))
         au[auLen] = 0
         au[auLen + 1] = 0
         au[auLen + 2] = 0
